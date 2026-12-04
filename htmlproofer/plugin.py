@@ -19,6 +19,8 @@ from mkdocs.structure.files import File, Files
 from mkdocs.structure.pages import Page
 import requests
 
+from htmlproofer.download import close_redirect_body, read_body_start
+
 URL_TIMEOUT = 10.0
 # Sites and the CDNs in front of them increasingly answer anything which doesn't look like a browser
 # with a 403, which reads as a broken link although the page opens in one
@@ -164,6 +166,7 @@ class HtmlProoferPlugin(BasePlugin):
             session = requests.Session()
             session.headers.update({**URL_HEADERS, 'User-Agent': self.config['user_agent']})
             session.max_redirects = 5
+            session.hooks['response'].append(close_redirect_body)
             self._local.session = session
         return session
 
@@ -285,9 +288,7 @@ class HtmlProoferPlugin(BasePlugin):
             response = self._get_session().get(url, timeout=URL_TIMEOUT, stream=True)
             try:
                 if self.config['skip_downloads'] is False:
-                    # Download the entire contents as to not break previous behaviour.
-                    for _ in response.iter_content(chunk_size=1024 * 1024):
-                        pass
+                    read_body_start(response, URL_TIMEOUT)
 
                 return response.status_code
             finally:

@@ -191,6 +191,10 @@ plugins:
 Optionally skip downloading of a remote URLs content via GET request. This can
 considerably reduce the time taken to validate URLs.
 
+By default, the plugin reads up to 1 MiB of the final response body and allows up to
+10 seconds for that read. Reaching either limit preserves the HTTP status. The plugin
+follows redirects using their headers and skips their bodies.
+
 ```yaml
 plugins:
   - htmlproofer:

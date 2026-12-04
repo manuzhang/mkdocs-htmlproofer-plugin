@@ -1,4 +1,9 @@
+import http.client
+from io import BytesIO
+import itertools
 import os.path
+import socket
+import time
 from unittest.mock import Mock, patch
 
 from mkdocs.config import Config
@@ -9,7 +14,9 @@ import mkdocs.utils
 import pytest
 import requests
 from requests import Response
+from urllib3.response import HTTPResponse
 
+from htmlproofer import download
 import htmlproofer.plugin
 from htmlproofer.plugin import HtmlProoferPlugin
 
@@ -82,7 +89,7 @@ def test_on_post_page(
     link_to_500 = '<a href="https://google.com"><a/>'
     iter_content = Mock()
     iter_content.side_effect = link_to_500
-    mock_requests.side_effect = [Mock(spec=Response, status_code=500, iter_content=iter_content)]
+    mock_requests.side_effect = [Mock(spec=Response, status_code=500, raw=Mock(), iter_content=iter_content)]
 
     plugin.files = empty_files
     page = Mock(
@@ -895,7 +902,7 @@ def test_report_invalid_url__not_raise_error__only_log_warning_is_called(log_war
 
 
 def mock_response(status_code):
-    return Mock(spec=Response, status_code=status_code, iter_content=Mock(return_value=[b'content']))
+    return Mock(spec=Response, status_code=status_code, raw=Mock(), iter_content=Mock(return_value=[b'content']))
 
 
 @pytest.mark.parametrize(
@@ -923,6 +930,94 @@ def test_resolve_web_scheme__response_is_closed(mock_requests, skip_downloads):
     assert plugin.resolve_web_scheme('https://example.com') == 200
     assert response.iter_content.called != skip_downloads
     response.close.assert_called_once()
+
+
+def test_get_session__redirect_body_is_skipped(plugin):
+    session = plugin._get_session()
+    redirect = Response()
+    redirect.url = 'https://example.com/start'
+    redirect.request = requests.Request('GET', redirect.url).prepare()
+    redirect.status_code = 302
+    redirect.headers['Location'] = '/end'
+    body = BytesIO(b'redirect body')
+    redirect.raw = HTTPResponse(body=body, preload_content=False)
+    final = Response()
+    final.status_code = 200
+    final.raw = HTTPResponse(body=BytesIO(b'final body'), preload_content=False)
+
+    with patch.object(session.get_adapter(redirect.url), 'send', side_effect=[redirect, final]) as send, \
+            patch.object(body, 'read', wraps=body.read) as read:
+        with session.request('GET', redirect.url, stream=True) as response:
+            assert send.call_args.args[0].url == 'https://example.com/end'
+            assert response.history == [redirect]
+            assert response.content == b'final body'
+        read.assert_not_called()
+        assert body.closed
+
+
+@patch.object(download, 'MAX_DOWNLOAD_BYTES', 10)
+def test_resolve_web_scheme__download_stops_at_byte_limit(plugin, mock_requests):
+    chunks = iter([b'1234'] * 100)
+    response = mock_response(200)
+    response.iter_content.return_value = chunks
+    mock_requests.side_effect = [response]
+
+    assert plugin.resolve_web_scheme('https://example.com') == 200
+    # Three chunks make 12 bytes, which reaches the limit, so the rest are left unread
+    assert len(list(chunks)) == 97
+    response.close.assert_called_once()
+
+
+def test_resolve_web_scheme__download_stops_at_time_limit(plugin, mock_requests):
+    chunks = iter([b'1'] * 100)
+    response = mock_response(200)
+    response.iter_content.return_value = chunks
+    mock_requests.side_effect = [response]
+
+    # The clock advances 4 seconds per reading, so the third chunk passes the 10 second limit
+    with patch.object(download.time, 'monotonic', side_effect=itertools.count(step=4)):
+        assert plugin.resolve_web_scheme('https://example.com') == 200
+    assert len(list(chunks)) == 97
+    response.close.assert_called_once()
+
+
+@patch.object(download, 'MAX_DOWNLOAD_SECONDS', 0.1)
+def test_resolve_web_scheme__deadline_interrupts_pending_read(plugin, mock_requests):
+    reader, writer = socket.socketpair()
+    with reader, writer, http.client.HTTPResponse(reader) as body:
+        reader.settimeout(3)
+        writer.sendall(b'HTTP/1.1 206 Partial Content\r\nContent-Length: 2\r\n\r\nx')
+        body.begin()
+        response = Response()
+        response.status_code = body.status
+        response.raw = HTTPResponse(body=body, headers=body.getheaders(), original_response=body,
+                                    preload_content=False, enforce_content_length=True)
+        mock_requests.side_effect = [response]
+
+        start = time.monotonic()
+        assert plugin.resolve_web_scheme('https://example.com') == 206
+        assert time.monotonic() - start < 2
+        assert body.isclosed()
+
+
+def test_resolve_web_scheme__socket_reads_share_body_deadline(plugin, mock_requests):
+    response = mock_response(200)
+    raw = response.raw._original_response.fp.raw
+    readinto = raw.readinto
+
+    def read_chunk(chunk_size):
+        buffer = bytearray(chunk_size)
+        for _ in range(3):
+            raw.readinto(buffer)
+        yield bytes(buffer)
+
+    response.iter_content.side_effect = read_chunk
+    mock_requests.side_effect = [response]
+    with patch.object(time, 'monotonic', side_effect=[0, 2, 7, 10]):
+        assert plugin.resolve_web_scheme('https://example.com') == 200
+
+    assert readinto.call_count == 2
+    assert [call.args for call in raw._sock.settimeout.call_args_list] == [(8,), (3,), (10,)]
 
 
 def test_resolve_web_scheme__download_error(plugin, mock_requests):
