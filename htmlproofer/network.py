@@ -1,8 +1,10 @@
 """Transport controls for content-selected URLs, including the actual socket destination."""
 
+from contextlib import contextmanager
 import ipaddress
 import re
 import socket
+import time
 from typing import Dict, List, Optional
 import urllib.parse
 
@@ -22,6 +24,41 @@ NAT64_NETWORK = ipaddress.ip_network('64:ff9b::/96')
 
 class DestinationBlocked(Exception):
     """A permanent policy rejection, kept outside urllib3's OSError retry handling."""
+
+
+class _BodyDeadlineReached(Exception):
+    """Stop reading while preserving the response status."""
+
+
+@contextmanager
+def body_read_deadline(response, deadline, read_timeout):
+    # urllib3's original http.client response owns the buffered socket reader. A single
+    # iter_content chunk (or chunk header) can involve several reads from that socket.
+    raw = response.raw._original_response.fp.raw
+    sock = raw._sock
+    readinto = raw.readinto
+
+    def read_before_deadline(buffer):
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            raise _BodyDeadlineReached()
+        sock.settimeout(min(remaining, read_timeout))
+        try:
+            return readinto(buffer)
+        except TimeoutError:
+            if remaining <= read_timeout:
+                raise _BodyDeadlineReached() from None
+            raise
+
+    raw.readinto = read_before_deadline
+    try:
+        yield
+    except _BodyDeadlineReached:
+        pass
+    finally:
+        del raw.readinto
+        if sock.fileno() != -1:
+            sock.settimeout(read_timeout)
 
 
 def public_address(address: str) -> bool:
